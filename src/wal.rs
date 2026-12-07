@@ -16,6 +16,9 @@ pub struct WalWriter {
 }
 
 impl WalWriter {
+    /// Open (or create) the WAL in append mode. Existing contents, if any,
+    /// are preserved — used when resuming a WAL that still has unflushed
+    /// records that were already replayed into the memtable.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
@@ -23,6 +26,25 @@ impl WalWriter {
             .append(true)
             .open(&path)
             .with_context(|| format!("Failed to open WAL at {:?}", path))?;
+
+        Ok(Self {
+            file: BufWriter::new(file),
+            path,
+        })
+    }
+
+    /// Create a fresh, empty WAL at `path`, truncating any previous
+    /// contents. Must be called right after a successful memtable flush so
+    /// that already-persisted (SSTable-backed) records are never replayed
+    /// again on the next restart.
+    pub fn create_new(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .with_context(|| format!("Failed to truncate WAL at {:?}", path))?;
 
         Ok(Self {
             file: BufWriter::new(file),

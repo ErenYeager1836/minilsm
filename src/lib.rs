@@ -1,3 +1,8 @@
+//! minilsm: a from-scratch, single-threaded LSM-tree key-value storage
+//! engine. See the crate README for the design overview (write path, read
+//! path, compaction) and explicitly out-of-scope items.
+#![forbid(unsafe_code)]
+
 pub mod engine;
 pub mod memtable;
 pub mod sstable;
