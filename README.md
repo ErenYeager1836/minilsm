@@ -1,5 +1,7 @@
 # minilsm
 
+[![CI](https://github.com/ErenYeager1836/minilsm/actions/workflows/ci.yml/badge.svg)](https://github.com/ErenYeager1836/minilsm/actions/workflows/ci.yml)
+
 A from-scratch, single-threaded **LSM-tree (Log-Structured Merge-tree)** key-value storage engine in Rust — the write-optimized storage design used (in much more elaborate form) by RocksDB, LevelDB, Cassandra, and Bigtable. Built as a credibility piece for a different storage design than a plain hash-table KV store: an LSM tree turns random writes into sequential, append-only I/O and pays for it with read-side complexity (merging across multiple sorted files), which is exactly what this project implements and tests honestly.
 
 This is a teaching/portfolio-scale implementation, not a production database. See [What this does *not* implement](#what-this-does-not-implement) before assuming otherwise.
