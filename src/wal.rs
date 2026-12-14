@@ -65,6 +65,14 @@ impl WalWriter {
         Ok(())
     }
 
+    /// fsync the WAL file (data + metadata) so appended records survive an
+    /// OS crash / power loss, not just a process crash.
+    pub fn sync(&mut self) -> Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

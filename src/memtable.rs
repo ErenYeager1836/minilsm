@@ -43,4 +43,18 @@ impl MemTable {
     pub fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> {
         self.map.iter()
     }
+
+    /// Ordered iteration over `[start, end)` (`end = None` means unbounded).
+    pub fn range<'a>(
+        &'a self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let hi = match end {
+            Some(e) => Excluded(e.to_vec()),
+            None => Unbounded,
+        };
+        self.map.range((Included(start.to_vec()), hi))
+    }
 }

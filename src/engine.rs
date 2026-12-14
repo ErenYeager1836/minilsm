@@ -168,6 +168,38 @@ impl LsmEngine {
         Ok(None)
     }
 
+    /// fsync the WAL. `put`/`delete` only flush to the OS (surviving a
+    /// process crash); call this to also survive an OS crash / power loss.
+    pub fn sync(&mut self) -> Result<()> {
+        self.wal.sync()
+    }
+
+    /// Ordered range scan over live (non-tombstoned) keys in `[start, end)`;
+    /// `end = None` means unbounded above. Results are sorted by key and the
+    /// newest version of each key wins (memtable > newer SSTables > older).
+    ///
+    /// Implementation note: this merges whole SSTables into a map, so it is
+    /// O(total data) per call, not O(result). It is simple and correct; a
+    /// k-way merge over block iterators would be the next step.
+    pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let in_range = |k: &[u8]| k >= start && end.is_none_or(|e| k < e);
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for sst in &self.sstables {
+            for (k, v) in sst.read_all_entries()? {
+                if in_range(&k) {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in self.memtable.range(start, end) {
+            merged.insert(k.clone(), v.clone());
+        }
+        Ok(merged
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect())
+    }
+
     /// Flush the active memtable to a new immutable SSTable, then persist
     /// the manifest and truncate the WAL.
     ///
@@ -273,4 +305,34 @@ impl LsmEngine {
 /// Parse the numeric id out of a `"{:06}.sst"`-style filename.
 fn parse_sst_id(filename: &str) -> Option<usize> {
     filename.strip_suffix(".sst")?.parse().ok()
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_merges_memtable_and_sstables_with_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = LsmEngine::open(dir.path()).unwrap();
+        for i in 0..10u8 {
+            db.put(&[b'k', i], &[i]).unwrap();
+        }
+        db.flush_memtable().unwrap();
+        db.put(&[b'k', 3], b"new").unwrap();
+        db.delete(&[b'k', 4]).unwrap();
+        db.flush_memtable().unwrap();
+        db.put(&[b'k', 5], b"newer").unwrap();
+        db.delete(&[b'k', 6]).unwrap();
+        let all = db.scan(b"k", None).unwrap();
+        let keys: Vec<u8> = all.iter().map(|(k, _)| k[1]).collect();
+        assert_eq!(keys, vec![0, 1, 2, 3, 5, 7, 8, 9]);
+        assert_eq!(all[3].1, b"new");
+        assert_eq!(all[4].1, b"newer");
+        let r = db.scan(&[b'k', 2], Some(&[b'k', 8])).unwrap();
+        assert_eq!(r.len(), 4);
+        db.sync().unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.scan(b"k", None).unwrap(), all);
+    }
 }
