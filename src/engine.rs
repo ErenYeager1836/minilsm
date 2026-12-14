@@ -178,17 +178,14 @@ impl LsmEngine {
     /// `end = None` means unbounded above. Results are sorted by key and the
     /// newest version of each key wins (memtable > newer SSTables > older).
     ///
-    /// Implementation note: this merges whole SSTables into a map, so it is
-    /// O(total data) per call, not O(result). It is simple and correct; a
-    /// k-way merge over block iterators would be the next step.
+    /// Implementation note: each SSTable contributes only the blocks that
+    /// overlap the range (via its sparse index), merged into a map. A true
+    /// streaming k-way merge would be the next step.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let in_range = |k: &[u8]| k >= start && end.is_none_or(|e| k < e);
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         for sst in &self.sstables {
-            for (k, v) in sst.read_all_entries()? {
-                if in_range(&k) {
-                    merged.insert(k, v);
-                }
+            for (k, v) in sst.scan_range(start, end)? {
+                merged.insert(k, v);
             }
         }
         for (k, v) in self.memtable.range(start, end) {

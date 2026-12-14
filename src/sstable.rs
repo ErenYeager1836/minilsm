@@ -401,6 +401,44 @@ impl SSTable {
         Ok(out)
     }
 
+    /// Entries (including tombstones) with `start <= key < end` (`end = None`
+    /// is unbounded), in sorted order. Uses the sparse index to read only the
+    /// blocks that can overlap the range.
+    pub fn scan_range(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        let mut out = BTreeMap::new();
+        // First candidate block: the last block whose first_key <= start
+        // (or block 0 if start precedes everything).
+        let first = self
+            .index
+            .partition_point(|e| e.first_key.as_slice() <= start)
+            .saturating_sub(1);
+        for entry in self.index.iter().skip(first) {
+            if let Some(e) = end {
+                if entry.first_key.as_slice() >= e {
+                    break;
+                }
+            }
+            let block = self.read_block(entry)?;
+            let mut pos = 0usize;
+            while pos < block.len() {
+                let (key, value, next) = decode_entry_at(&block, pos)?;
+                pos = next;
+                if key.as_slice() < start {
+                    continue;
+                }
+                if end.is_some_and(|e| key.as_slice() >= e) {
+                    break;
+                }
+                out.insert(key, value);
+            }
+        }
+        Ok(out)
+    }
+
     /// Number of data blocks (sparse index entries) in this table.
     pub fn block_count(&self) -> usize {
         self.index.len()
