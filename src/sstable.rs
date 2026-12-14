@@ -121,6 +121,9 @@ struct IndexEntry {
     length: u32,
 }
 
+/// Sorted key -> value-or-tombstone map.
+pub type Entries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 pub struct SSTable {
     path: PathBuf,
     index: Vec<IndexEntry>,
@@ -409,18 +412,25 @@ impl SSTable {
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        Ok(self.scan_range_limited(start, end, usize::MAX)?.0)
+    }
+
+    /// Like [`Self::scan_range`] but stops after `limit` entries. The bool is
+    /// `true` when the scan was cut short (more entries exist in the range).
+    pub fn scan_range_limited(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Entries, bool)> {
         let mut out = BTreeMap::new();
-        // First candidate block: the last block whose first_key <= start
-        // (or block 0 if start precedes everything).
         let first = self
             .index
             .partition_point(|e| e.first_key.as_slice() <= start)
             .saturating_sub(1);
         for entry in self.index.iter().skip(first) {
-            if let Some(e) = end {
-                if entry.first_key.as_slice() >= e {
-                    break;
-                }
+            if end.is_some_and(|e| entry.first_key.as_slice() >= e) {
+                break;
             }
             let block = self.read_block(entry)?;
             let mut pos = 0usize;
@@ -431,12 +441,15 @@ impl SSTable {
                     continue;
                 }
                 if end.is_some_and(|e| key.as_slice() >= e) {
-                    break;
+                    return Ok((out, false));
+                }
+                if out.len() >= limit {
+                    return Ok((out, true));
                 }
                 out.insert(key, value);
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     /// Number of data blocks (sparse index entries) in this table.

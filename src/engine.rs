@@ -197,6 +197,59 @@ impl LsmEngine {
             .collect())
     }
 
+    /// Like [`Self::scan`] but returns at most `limit` live entries (the
+    /// smallest keys), reading only as much of each SSTable as needed.
+    pub fn scan_limit(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut per_source = limit.saturating_add(8);
+        loop {
+            let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            // Smallest "last key returned" over sources that were cut short;
+            // nothing beyond it can be trusted yet.
+            let mut frontier: Option<Vec<u8>> = None;
+            let mut note_trunc = |last: Option<&Vec<u8>>| {
+                if let Some(l) = last {
+                    if frontier.as_ref().is_none_or(|f| l < f) {
+                        frontier = Some(l.clone());
+                    }
+                }
+            };
+            for sst in &self.sstables {
+                let (m, trunc) = sst.scan_range_limited(start, end, per_source)?;
+                if trunc {
+                    note_trunc(m.keys().next_back());
+                }
+                merged.extend(m);
+            }
+            let mut mem_trunc = false;
+            let mut last_mem = None;
+            for (n, (k, v)) in self.memtable.range(start, end).enumerate() {
+                if n >= per_source {
+                    mem_trunc = true;
+                    break;
+                }
+                last_mem = Some(k.clone());
+                merged.insert(k.clone(), v.clone());
+            }
+            if mem_trunc {
+                note_trunc(last_mem.as_ref());
+            }
+            let live: Vec<(Vec<u8>, Vec<u8>)> = merged
+                .into_iter()
+                .filter(|(k, _)| frontier.as_ref().is_none_or(|f| k <= f))
+                .filter_map(|(k, v)| v.map(|v| (k, v)))
+                .collect();
+            if live.len() >= limit || frontier.is_none() {
+                return Ok(live.into_iter().take(limit).collect());
+            }
+            per_source = per_source.saturating_mul(2);
+        }
+    }
+
     /// Flush the active memtable to a new immutable SSTable, then persist
     /// the manifest and truncate the WAL.
     ///
@@ -328,6 +381,12 @@ mod scan_tests {
         assert_eq!(all[4].1, b"newer");
         let r = db.scan(&[b'k', 2], Some(&[b'k', 8])).unwrap();
         assert_eq!(r.len(), 4);
+        for lim in 0..10 {
+            assert_eq!(
+                db.scan_limit(b"k", None, lim).unwrap(),
+                all[..lim.min(all.len())].to_vec()
+            );
+        }
         db.sync().unwrap();
         db.compact().unwrap();
         assert_eq!(db.scan(b"k", None).unwrap(), all);
