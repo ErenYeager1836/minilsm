@@ -80,38 +80,93 @@ impl WalWriter {
 
 pub struct WalReader;
 
+/// Largest WAL payload accepted on replay. A length prefix above this can
+/// only come from a torn or corrupted header, and must not drive a
+/// multi-gigabyte allocation.
+pub const MAX_RECORD_LEN: usize = 256 * 1024 * 1024;
+const HEADER_LEN: usize = 8;
+
+/// Result of replaying a WAL.
+#[derive(Debug, Default)]
+pub struct Replay {
+    /// Every complete, checksum-valid record, in order.
+    pub ops: Vec<WalOp>,
+    /// Byte length of the valid prefix of the file.
+    pub valid_len: u64,
+    /// Bytes after `valid_len` that belonged to a torn final record.
+    pub torn_bytes: u64,
+}
+
 impl WalReader {
+    /// Replay the WAL, returning only the records.
+    ///
+    /// See [`WalReader::replay_detailed`] for how a torn tail is handled.
     pub fn replay(path: impl AsRef<Path>) -> Result<Vec<WalOp>> {
+        Ok(Self::replay_detailed(path)?.ops)
+    }
+
+    /// Replay the WAL and report where its valid prefix ends.
+    ///
+    /// A crash in the middle of `append` leaves a partial record at the end
+    /// of the file: a short header, a short payload, or a full-length
+    /// payload whose checksum does not match because only part of it reached
+    /// the disk. That record was never acknowledged to the caller, so it is
+    /// dropped and reported in `torn_bytes` (LevelDB and RocksDB do the same
+    /// in their default recovery mode).
+    ///
+    /// A bad record that is *followed by more data* is different: it cannot
+    /// be a torn write, so it is real corruption and replay fails rather
+    /// than silently dropping acknowledged writes after it.
+    pub fn replay_detailed(path: impl AsRef<Path>) -> Result<Replay> {
         let path = path.as_ref();
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok(Replay::default());
         }
 
-        let file = File::open(path)?;
-        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        File::open(path)
+            .and_then(|f| BufReader::new(f).read_to_end(&mut buf))
+            .with_context(|| format!("Failed to read WAL at {:?}", path))?;
+
         let mut ops = Vec::new();
-
-        let mut len_buf = [0u8; 4];
-        let mut crc_buf = [0u8; 4];
-
-        while reader.read_exact(&mut len_buf).is_ok() {
-            let len = u32::from_le_bytes(len_buf) as usize;
-            reader.read_exact(&mut crc_buf)?;
-            let expected_crc = u32::from_le_bytes(crc_buf);
-
-            let mut payload = vec![0u8; len];
-            reader.read_exact(&mut payload)?;
-
-            let actual_crc = crc32fast::hash(&payload);
-            if actual_crc != expected_crc {
-                anyhow::bail!("WAL checksum mismatch! Corrupted record detected.");
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let rest = buf.len() - pos;
+            if rest < HEADER_LEN {
+                break; // torn header
             }
-
-            let op: WalOp = bincode::deserialize(&payload)?;
+            let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+            if len > MAX_RECORD_LEN || len > rest - HEADER_LEN {
+                // The payload runs past end of file: a torn final record.
+                // (A huge length in the middle of the file is caught too: it
+                // would also run past the end.)
+                break;
+            }
+            let end = pos + HEADER_LEN + len;
+            let payload = &buf[pos + HEADER_LEN..end];
+            if crc32fast::hash(payload) != expected_crc {
+                if end == buf.len() {
+                    break; // last record, partially written
+                }
+                anyhow::bail!(
+                    "WAL {:?}: checksum mismatch in record at byte {} with {} bytes after it (corruption, not a torn write)",
+                    path,
+                    pos,
+                    buf.len() - end
+                );
+            }
+            let op: WalOp = bincode::deserialize(payload)
+                .with_context(|| format!("WAL {:?}: undecodable record at byte {}", path, pos))?;
             ops.push(op);
+            pos = end;
         }
 
-        Ok(ops)
+        Ok(Replay {
+            ops,
+            valid_len: pos as u64,
+            torn_bytes: (buf.len() - pos) as u64,
+        })
     }
 }
 
@@ -155,5 +210,78 @@ mod tests {
                 key: b"k1".to_vec()
             }
         );
+    }
+
+    fn write_two(path: &Path) -> u64 {
+        let mut w = WalWriter::open(path).unwrap();
+        w.append(&WalOp::Put {
+            key: b"a".to_vec(),
+            value: b"1".to_vec(),
+        })
+        .unwrap();
+        w.append(&WalOp::Put {
+            key: b"b".to_vec(),
+            value: b"2".to_vec(),
+        })
+        .unwrap();
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    #[test]
+    fn torn_tail_at_every_cut_point_is_dropped_not_fatal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("w.wal");
+        let full = write_two(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let first_len = {
+            let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as u64;
+            8 + len
+        };
+        // Simulate a crash after every possible prefix of the second record.
+        for cut in first_len..full {
+            std::fs::write(&path, &bytes[..cut as usize]).unwrap();
+            let r = WalReader::replay_detailed(&path).unwrap();
+            assert_eq!(r.ops.len(), 1, "cut at {cut}");
+            assert_eq!(r.valid_len, first_len);
+            assert_eq!(r.torn_bytes, cut - first_len);
+        }
+    }
+
+    #[test]
+    fn torn_tail_with_garbage_payload_is_dropped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("w.wal");
+        let full = write_two(&path) as usize;
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Full-length final record whose payload only partly hit the disk.
+        bytes[full - 1] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let r = WalReader::replay_detailed(&path).unwrap();
+        assert_eq!(r.ops.len(), 1);
+        assert!(r.torn_bytes > 0);
+    }
+
+    #[test]
+    fn corruption_before_valid_records_is_an_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("w.wal");
+        write_two(&path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[9] ^= 0xFF; // inside the first payload; the second record follows
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalReader::replay_detailed(&path).unwrap_err().to_string();
+        assert!(err.contains("corruption"), "{err}");
+    }
+
+    #[test]
+    fn huge_length_prefix_does_not_allocate() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("w.wal");
+        let mut bytes = u32::MAX.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8; 12]);
+        std::fs::write(&path, &bytes).unwrap();
+        let r = WalReader::replay_detailed(&path).unwrap();
+        assert!(r.ops.is_empty());
+        assert_eq!(r.torn_bytes, 16);
     }
 }

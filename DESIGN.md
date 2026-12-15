@@ -103,14 +103,10 @@ unindexed layout would not have supported at all.
   this data sizes"); at real production sizes, a single compaction pass
   would need as much free RAM as the sum of input table sizes, which is a
   hard ceiling, not just a performance regression.
-- **No per-block checksums on SSTable data** — only the WAL has CRC32
-  protection (`src/wal.rs`). A silently corrupted byte inside an SSTable
-  data block (bad disk sector, truncated write not caught by the
-  filesystem) would currently either produce wrong data or a panic in
-  `decode_entry_at`, with no way to distinguish "this table is corrupt"
-  from "this is a bug." The WAL being the only checksummed layer is a
-  real asymmetry: once data is flushed into an SSTable, the engine trusts
-  the filesystem's integrity completely.
+- **Detect, don't repair.** Since 0.2 every SSTable block, the index and
+  the bloom filter are CRC32-checked (format v2), so corruption surfaces as
+  an error naming the file and offset. There is no quarantine-and-continue
+  mode: one bad block makes reads that touch it fail.
 - **Single-owner access (`&mut self` for writes), no `Arc<RwLock<>>`
   wrapper, no multi-reader/multi-writer story.** This buys away all
   concurrency-correctness complexity (no need to reason about a reader
@@ -161,11 +157,9 @@ What would actually need to change:
   would be necessary for anything resembling a real deployment — the
   current explicit, synchronous, single-owner model is fine for an
   embedded single-threaded use case and nowhere near sufficient past that.
-- **Per-block checksums on SSTable data**, not just the WAL, become more
-  important as data volume (and thus exposure to real disk-level
-  corruption) grows; at small scale a corrupted block is statistically
-  unlikely enough to be acceptable for a portfolio project, but it is not
-  a tradeoff that holds up as data size and uptime both increase.
+- **Scrubbing.** Checksums only fire when a block is read. At scale a
+  background scrub that reads every block periodically would find rot in
+  cold data before a compaction or a rare query trips over it.
 
 ## What I'd do differently now
 
@@ -201,31 +195,52 @@ block-based sparse-index format wasn't the original plan, it was the
 mechanism chosen to make `SSTable::open()` cheap once reloading on
 restart actually had to work.
 
+## The 0.2 durability pass
+
+A review of the crash story against what the code actually did found four
+gaps, each now fixed with a test that fails on 0.1:
+
+1. **A torn WAL tail bricked the database.** A crash halfway through
+   `append` leaves a partial record. 0.1's replay hit EOF mid-record and
+   returned an error, so `open()` failed forever. Worse, a torn 4-byte
+   length could ask for a 4GB allocation. Replay now treats an incomplete
+   or bad *final* record as a write that never happened (it was never
+   acknowledged), truncates it off the file before appending again, and
+   still errors on a bad record that has valid records after it.
+2. **"fsync'd via flush()" was not an fsync.** The flush path claimed the
+   SSTable was durable before the manifest switched, but `BufWriter::flush`
+   only reaches the page cache. On power loss the manifest rename could
+   persist while the table or manifest contents did not, after the WAL had
+   already been truncated: silent loss of every flushed key. The table,
+   the manifest temp file and the directory are now fsynced in order.
+3. **No integrity check on SSTables.** See "Detect, don't repair" above.
+   The test that flips every byte of a table found that even before
+   checksums, damaged footers could drive huge allocations and a damaged
+   bloom header could divide by zero; all on-disk lengths are now
+   bounds-checked before use.
+4. **Crash leftovers were never cleaned up.** Tables from an interrupted
+   flush or compaction stayed on disk forever. `open()` now removes any
+   `NNNNNN.sst` not in the manifest and a stale `MANIFEST.tmp`; this is safe
+   because such a table's data is always also in a live table or the WAL.
+
 ## Failure modes
 
 - **Process killed mid-flush, after the SSTable is written but before the
   manifest is updated.** On restart, the manifest doesn't know about the
-  new SSTable file, so it's orphaned on disk (never read, never cleaned
-  up) and the WAL (not yet truncated) replays the same writes back into
-  the memtable. Outcome: no data loss, a small amount of wasted disk space
-  from the orphaned file, and the same data gets flushed into a *new*
-  SSTable file on the next flush. This is the specific ordering the doc
+  new SSTable file, so `open()` deletes it, and the WAL (not yet truncated)
+  replays the same writes back into the memtable. Outcome: no data loss;
+  the same data gets flushed again on the next flush. This is the specific ordering the doc
   comment on `flush_memtable` calls out as deliberately safe.
 - **Process killed mid-compaction, after the new merged SSTable is written
   and the manifest updated, but before the old files are deleted.** Same
-  shape: harmless redundant files survive on disk, next restart reads the
-  manifest (which already points only at the new table) and the old files
-  are simply never referenced again — they'd need a manual sweep to
-  reclaim the space, since nothing in the engine currently does that.
-- **A corrupted byte inside an SSTable data block** (disk bit-rot, a
-  partial write the filesystem didn't fully guarantee). Because SSTable
-  blocks have no checksum, `decode_entry_at` in `src/sstable.rs` will
-  either silently return wrong key/value bytes (if the corruption
-  produces a structurally valid-looking length-prefixed record) or panic
-  via a `bail!`/slice-index failure (if it doesn't). There is no
-  "quarantine this table and keep serving the rest" path — an engine built
-  for this would need per-block checksums and a strategy for a table that
-  fails validation on open.
+  shape: the manifest already points only at the new table, so the old
+  files are unreferenced and `open()` deletes them.
+- **A corrupted byte inside an SSTable.** Since format v2, a damaged data
+  block fails its CRC32 when read and the read returns an error naming the
+  file and offset; a damaged index, bloom filter or footer fails at
+  `open()`. Tables still in the v1 format (written by 0.1, until the next
+  compaction rewrites them) have no checksums and keep the old behaviour:
+  wrong bytes or a decode error.
 - **Concurrent access from two threads (not supported, but easy to
   accidentally attempt).** Nothing in the type system currently prevents
   wrapping `LsmEngine` in something like `Arc<Mutex<_>>` externally and
