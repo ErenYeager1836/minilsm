@@ -1,8 +1,8 @@
 [package]
 name = "minilsm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "A from-scratch, single-threaded LSM-tree key-value storage engine in Rust (memtable + WAL, block-based SSTables with sparse index + bloom filters, full compaction)."
+description = "A from-scratch, single-threaded LSM-tree key-value storage engine in Rust (WAL with torn-write recovery, checksummed block-based SSTables with sparse index + bloom filters, crash-safe flush and full compaction)."
 license = "MIT"
 repository = "https://github.com/ErenYeager1836/minilsm"
 

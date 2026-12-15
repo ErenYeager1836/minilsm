@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,16 +40,26 @@ impl LsmEngine {
         fs::create_dir_all(&dir)?;
 
         let (sstables, next_sst_id) = Self::load_from_manifest(&dir)?;
+        Self::remove_orphans(&dir, &sstables)?;
 
         let wal_path = dir.join(WAL_FILE);
         let mut memtable = MemTable::new();
         if wal_path.exists() {
-            let replayed_ops = WalReader::replay(&wal_path)?;
-            for op in replayed_ops {
+            let replay = WalReader::replay_detailed(&wal_path)?;
+            for op in replay.ops {
                 match op {
                     WalOp::Put { key, value } => memtable.put(key, value),
                     WalOp::Delete { key } => memtable.delete(key),
                 }
+            }
+            if replay.torn_bytes > 0 {
+                // Cut the torn record off before appending again. Otherwise
+                // the next record would land after the garbage, and the
+                // following open would see "bad record followed by data",
+                // which is (correctly) treated as corruption.
+                let f = fs::OpenOptions::new().write(true).open(&wal_path)?;
+                f.set_len(replay.valid_len)?;
+                f.sync_all()?;
             }
         }
         let wal = WalWriter::open(&wal_path)?;
@@ -97,10 +107,34 @@ impl LsmEngine {
         Ok((sstables, max_id + 1))
     }
 
-    /// Atomically persist the current, ordered list of SSTable filenames
-    /// so the next `open()` knows exactly what's live on disk. Written via
-    /// write-tmp-then-rename so a crash mid-write never leaves a
-    /// half-written manifest behind.
+    /// Delete files a crash left behind: SSTables that are not in the
+    /// manifest (a flush or compaction that died before the manifest was
+    /// switched, or a compaction that died before deleting its inputs) and a
+    /// stale `MANIFEST.tmp`. None of them can hold data that is not also in
+    /// the live tables or the WAL, so removing them only reclaims space; it
+    /// also guarantees a new table id never collides with a stale file.
+    fn remove_orphans(dir: &Path, live: &[SSTable]) -> Result<()> {
+        let live: HashSet<&std::ffi::OsStr> =
+            live.iter().filter_map(|s| s.path().file_name()).collect();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_sst = name.to_str().and_then(parse_sst_id).is_some();
+            if (is_sst && !live.contains(name.as_os_str())) || name == MANIFEST_TMP_FILE {
+                fs::remove_file(entry.path())
+                    .with_context(|| format!("Failed to remove orphaned {:?}", entry.path()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically and durably persist the current, ordered list of SSTable
+    /// filenames so the next `open()` knows exactly what's live on disk.
+    ///
+    /// Written as tmp file + fsync + rename + directory fsync. Without the
+    /// two fsyncs a power cut can leave the rename durable but the contents
+    /// not (an empty MANIFEST), after the WAL was already truncated: every
+    /// flushed key would be lost.
     fn write_manifest(&self) -> Result<()> {
         let tmp_path = self.dir.join(MANIFEST_TMP_FILE);
         {
@@ -114,8 +148,10 @@ impl LsmEngine {
                 writeln!(f, "{name}")?;
             }
             f.flush()?;
+            f.sync_all()?;
         }
         fs::rename(&tmp_path, self.dir.join(MANIFEST_FILE))?;
+        sync_dir(&self.dir)?;
         Ok(())
     }
 
@@ -254,7 +290,7 @@ impl LsmEngine {
     /// the manifest and truncate the WAL.
     ///
     /// Ordering matters for crash safety: the new SSTable file is written
-    /// and fsync'd (via `flush()`) *before* the manifest is updated, and
+    /// and fsync'd *before* the manifest is durably updated, and
     /// the manifest is updated *before* the WAL is truncated. If the
     /// process crashes between the manifest update and the WAL truncation,
     /// the next startup will reload the new SSTable from the manifest
@@ -350,6 +386,19 @@ impl LsmEngine {
     pub fn total_block_count(&self) -> usize {
         self.sstables.iter().map(|s| s.block_count()).sum()
     }
+}
+
+/// fsync a directory so a rename or a new file inside it is durable.
+/// Directories cannot be opened for fsync on Windows; NTFS journals the
+/// metadata change instead, so this is a no-op there.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?
+        .sync_all()
+        .with_context(|| format!("Failed to fsync directory {:?}", dir))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Parse the numeric id out of a `"{:06}.sst"`-style filename.

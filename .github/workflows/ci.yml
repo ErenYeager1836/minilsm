@@ -41,3 +41,17 @@ jobs:
 
       - name: Cargo bench (compile-check only, no `cargo install` needed)
         run: cargo bench --no-run --verbose
+
+  test-other-os:
+    # Directory fsync is Unix-only (no-op on Windows); run the durability
+    # suite on all three platforms.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test
+        run: cargo test --verbose
